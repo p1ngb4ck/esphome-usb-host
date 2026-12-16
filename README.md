@@ -45,10 +45,10 @@ controllers of an ESP32-P4: `dual_host: true`; a USB device (`tinyusb: port:`) o
 
 ## Catalog
 - Components (folder on main, configuration):
-  - `usb_host`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/esphome/components/usb_host),
+  - `usb_host`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/usb_host),
     [configuration](CONFIGURATION.md#usb_host), [mode switch](CONFIGURATION.md#mode_switch),
     [driver options](CONFIGURATION.md#options-every-usb-driver-has)
-  - `tinyusb`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/esphome/components/tinyusb),
+  - `tinyusb`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/tinyusb),
     [configuration](CONFIGURATION.md#tinyusb-beside-usb_host-esp32-p4)
 - Branches:
   - [`main`](https://github.com/p1ngb4ck/esphome-usb-host/tree/main): the whole topic
@@ -155,7 +155,7 @@ what all those dongles need. Everyone this project builds on:
 
 ## Branch structure
 
-Each `pr/` branch holds one part of this topic on top of upstream and says in its `BRANCH.md` what it is based on.
+Every branch holds only this topic's components in `components/` (for `external_components`); the ESPHome core and every other component come from the installed ESPHome or from the topic repos named above. Each `pr/` branch holds one part of this topic and says in its `BRANCH.md` what it is based on.
 `main` holds all of them.
 
 | Branch | Based on |
