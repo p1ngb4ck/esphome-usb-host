@@ -9,8 +9,7 @@ the ESP32-P4 both USB controllers run at once; devices that start in the wrong m
 One shared USB task and one transfer engine (bulk, interrupt, control, isochronous) serve every driver. Each device
 goes to the drivers in this order: a driver whose filters name it (`vid` / `pid` / names), a driver whose built-in
 table names it, then the drivers of its interface classes - per interface, so one device can feed several drivers.
-A driver's `blacklist` keeps a device away. The drivers themselves are in esphome-usb-drivers; take `usb_host` from
-this repository only, not the older copy in esphome-usb-drivers.
+A driver's `blacklist` keeps a device away. The drivers themselves are in esphome-usb-drivers.
 
 ## Quick start
 Chips: ESP32-S2, ESP32-S3, ESP32-P4, ESP32-H4, ESP32-S31
@@ -39,16 +38,19 @@ controllers of an ESP32-P4: `dual_host: true`; a USB device (`tinyusb: port:`) o
 | [`max_transfer_requests`](CONFIGURATION.md#usb_host) | transfers in flight per client, 1-32 | `16` |
 | [`controllers` / `dual_host`](CONFIGURATION.md#usb_host) | P4: `high_speed`, `full_speed`, `both` | `high_speed` |
 | [`fs_pins`](CONFIGURATION.md#usb_host) | ESP32-P4: GPIO pair of the full-speed controller | `26_27` |
+| [`nvs_namespace`](CONFIGURATION.md#usb_host) | ESP32-P4: that GPIO pair read from the NVS at boot | - |
 | [`mode_switch`](CONFIGURATION.md#mode_switch) | `hid2hci`, usb_modeswitch `bulk_messages`, `control` | - |
 | [`vid` / `pid` / `blacklist`](CONFIGURATION.md#options-every-usb-driver-has) | options of every driver | any device |
 | [`tinyusb: port`](CONFIGURATION.md#tinyusb-beside-usb_host-esp32-p4) | P4: the controller it uses | `full_speed` |
 
 ## Catalog
 - Components (folder on main, configuration):
-  - `usb_host`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/usb_host),
+  - `usb_host`: the USB host that hands every device to its drivers;
+    [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/usb_host),
     [configuration](CONFIGURATION.md#usb_host), [mode switch](CONFIGURATION.md#mode_switch),
     [driver options](CONFIGURATION.md#options-every-usb-driver-has)
-  - `tinyusb`: [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/tinyusb),
+  - `tinyusb`: the chip as a USB device, on the ESP32-P4 also beside `usb_host`;
+    [folder](https://github.com/p1ngb4ck/esphome-usb-host/tree/main/components/tinyusb),
     [configuration](CONFIGURATION.md#tinyusb-beside-usb_host-esp32-p4)
 - Branches:
   - [`main`](https://github.com/p1ngb4ck/esphome-usb-host/tree/main): the whole topic
@@ -56,9 +58,12 @@ controllers of an ESP32-P4: `dual_host: true`; a USB device (`tinyusb: port:`) o
   - [`pr/usb-host-dual-host`](https://github.com/p1ngb4ck/esphome-usb-host/tree/pr/usb-host-dual-host)
   - [`pr/usb-host-mode-switch`](https://github.com/p1ngb4ck/esphome-usb-host/tree/pr/usb-host-mode-switch)
   - [`pr/tinyusb-port`](https://github.com/p1ngb4ck/esphome-usb-host/tree/pr/tinyusb-port)
-- Needed repos: [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform) (esp32)
+- Needs, always: [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform) (`esp32`)
 - Drivers: [esphome-usb-drivers](https://github.com/p1ngb4ck/esphome-usb-drivers)
-- All topics together: `github://p1ngb4ck/esphome@dev`
+- The package system's part of these components is in
+  [esphome-package-manager](https://github.com/p1ngb4ck/esphome-package-manager) (`patches/`).
+- All topics together: [`p1ngb4ck/esphome`](https://github.com/p1ngb4ck/esphome) `dev`, installed as the ESPHome (see
+  [Branches](#branches))
 
 ---
 
@@ -70,10 +75,8 @@ vendor and product ID in advance. On the ESP32-P4 both USB controllers can run a
 the wrong mode (Bluetooth dongles that enumerate as a driver CD, HID-proxy dongles) are switched automatically.
 
 The device drivers (USB storage, optical drives, HID, UVC cameras, Bluetooth dongles, audio, serial adapters,
-Ethernet) are in [esphome-usb-drivers](https://github.com/p1ngb4ck/esphome-usb-drivers). esphome-usb-drivers' `main`
-carries an older copy of `usb_host`: take `usb_host` from this repository only. `esp32` comes from its owner
-[esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform); use only one `esp32` source in a
-config.
+Ethernet, WiFi) are in [esphome-usb-drivers](https://github.com/p1ngb4ck/esphome-usb-drivers). `esp32` comes from
+[esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform).
 
 ## Examples
 
@@ -117,7 +120,7 @@ switching (hid2hci, usb_modeswitch messages, control requests), `tinyusb` beside
 
 ## Branches
 
-One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994a87176f`.
+One branch per change; `main` contains every branch. Base: ESPHome `dev` at `d09d54a773`.
 
 | Branch | Change | Chips | Needs |
 |---|---|---|---|
@@ -137,8 +140,10 @@ One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994
    runtime, kept in the preferences.
 5. `high_speed` / `full_speed`: a USB device on one controller beside `usb_host` on the other.
 
-All topics together: `github://p1ngb4ck/esphome@dev`. `external_components` replaces components only; the ESPHome
-core of the build host stays as installed.
+All topics together: [`p1ngb4ck/esphome`](https://github.com/p1ngb4ck/esphome) `dev` is ESPHome with every topic and the
+package system. Its components need its own core, so install it as the ESPHome
+(`pip install https://github.com/p1ngb4ck/esphome/archive/dev.zip`), not as a source of `external_components`, which
+replaces components only.
 
 ## License
 

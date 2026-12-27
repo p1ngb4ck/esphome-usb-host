@@ -12,7 +12,10 @@ The first steps are in [README.md](README.md).
 | `controllers` | `high_speed` | ESP32-P4: which controller(s) run as host - `high_speed`, `full_speed` or `both`. |
 | `dual_host` | `false` | ESP32-P4: both controllers as hosts (same as `controllers: both`). |
 | `fs_pins` | `26_27` | ESP32-P4: the GPIO pair of the full-speed controller, `26_27` or `24_25`. |
+| `nvs_namespace` | - | ESP32-P4: the key `fs` (i8) of this NVS namespace overrides `fs_pins` at boot, for one firmware on boards with different wiring: `0` = GPIO24/25, `1` = GPIO26/27, `2` = no full-speed host. |
 | `full_speed_only` | `false` | ESP32-P4 / S31: the high-speed controller as a full / low-speed host. |
+| `isochronous` | `false` | Compile the isochronous transfers in even when no configured driver asks for them. |
+| `full_speed_fifo_bias` | - | How the full-speed controller divides its FIFO: `balanced`, `in` or `periodic_out`. Needs ESP-IDF 5.5.3 or newer. |
 | `mode_switch` | - | Devices switched to their working mode before they are routed, see below. |
 
 Both controllers need ESP-IDF 5.4 or newer.
@@ -32,7 +35,8 @@ Drivers built on `usb_host` (esphome-usb-drivers) take these in their device ent
 | Option | Description |
 |---|---|
 | `vid` / `pid` | Give this one device to this entry (hex, `0x046D`). Without them the entry takes any device of its class. |
-| `manufacturer` / `product` | Match the device's descriptor strings. |
+| `manufacturer` / `product` | Match the device's descriptor strings (`usb_uart`). |
+| `interface_description` | Match the descriptor string of an interface (`usb_uart`). |
 | `blacklist` | Devices this driver never takes: a list of `vid`, `pid` and optionally `interfaces` (interface numbers 0-31; without it the whole device). |
 
 ```yaml

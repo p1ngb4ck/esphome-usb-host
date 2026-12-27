@@ -89,6 +89,7 @@ ESPHOME_LOG_TAG(TAG, "usb_host");
 struct TransferRequest;
 class USBClient;
 class USBHost;
+USBHost *get_usb_host();
 
 // constants for setup packet type
 static constexpr uint8_t USB_RECIP_DEVICE = 0;
@@ -533,27 +534,6 @@ class USBClient : public Component {
   /// Several-devices drivers: the same on one of their devices.
   bool stream_open(UsbDevice &dev, IsocStream &stream, USBClient *cb);
   void stream_close(IsocStream &stream);
-
-  // Override in subclass to consume one received isochronous packet (IN endpoints).
-  // Called from USB-task context -- must be fast and non-blocking.
-  virtual void on_isoc_packet(uint8_t ep_addr, const uint8_t *data, size_t len, bool error) {}
-  // The same with its stream (several-devices drivers: stream.device says whose) and whether the host skipped the
-  // packet's (micro)frame (no data, not an error for on_isoc_packet); by default on_isoc_packet().
-  virtual void on_stream_packet(IsocStream &stream, const uint8_t *data, size_t len, bool error, bool skipped) {
-    this->on_isoc_packet(stream.ep_addr, data, len, error);
-  }
-  // Override in subclass to produce one isochronous packet (OUT endpoints). max_len is what
-  // the sample clock allows this packet to carry; return how many bytes were written. The
-  // rest of the packet is zero filled, so a short return is silence rather than stale audio.
-  // Called from USB-task context -- must be fast and non-blocking.
-  virtual size_t on_isoc_fill(uint8_t ep_addr, uint8_t *data, size_t max_len) { return 0; }
-  virtual void on_isoc_out_error(uint8_t ep_addr) {}
-  virtual size_t on_stream_fill(IsocStream &stream, uint8_t *data, size_t max_len) {
-    return this->on_isoc_fill(stream.ep_addr, data, max_len);
-  }
-  virtual void on_stream_out_error(IsocStream &stream) { this->on_isoc_out_error(stream.ep_addr); }
-  // Called on the main loop once the open sequence finished, successfully or not.
-  virtual void on_stream_open(IsocStream &stream, bool ok) {}
 #endif
 
   // Bytes a single transfer of this client can carry. Sized from the attached device's
@@ -584,8 +564,10 @@ class USBClient : public Component {
   /// Several-devices drivers: the device's context is still used beyond its transfer pool (an isochronous stream
   /// still draining); its memory waits, the stream's close wakes the loop.
   virtual bool device_busy_(const UsbDevice &dev) const { return false; }
+  virtual bool device_close_pending_(UsbDevice &dev) { return false; }
   virtual bool starting_() const { return false; }
   bool reap_devices_();
+  void close_handle_(UsbDevice &dev);
   void bind_device_(uint8_t addr, uint32_t interfaces);
   bool open_devices_();
   bool open_device_(UsbDevice &dev);
@@ -649,6 +631,7 @@ class USBClient : public Component {
   /// Returns false, with no completion to follow, when the interface has no string or the
   /// read could not be started.
   bool read_interface_string_(uint8_t interface_number);
+  bool read_interface_string_(usb_device_handle_t device, uint8_t interface_number);
   /// The string read_interface_string_() asked for, or null when the read failed. It lives
   /// in the transfer buffer only until the next read, so copy what is needed.
   virtual void on_interface_string(uint8_t interface_number, const usb_str_desc_t *desc) {}
@@ -665,7 +648,7 @@ class USBClient : public Component {
   /// Report the claimed device to the connection callbacks. Idempotent; a subclass that
   /// reports itself calls this once the device is ready to use.
   void report_connected_();
-  virtual void on_disconnected() { this->trq_in_use_.store(0); }
+  virtual void on_disconnected() {}
 
 #ifdef USE_USB_HOST_SHARED_TASK
   enum class Registration : uint8_t { READY, WAIT, FAIL };
@@ -731,6 +714,30 @@ class USBClient : public Component {
 
   const usb_device_desc_t *get_device_desc_() const { return this->device_desc_; }
   const usb_config_desc_t *get_config_desc_() const { return this->config_desc_; }
+
+#ifdef USE_USB_ISOC_TRANSFERS
+ public:
+  // Override in subclass to consume one received isochronous packet (IN endpoints).
+  // Called from USB-task context -- must be fast and non-blocking.
+  virtual void on_isoc_packet(uint8_t ep_addr, const uint8_t *data, size_t len, bool error) {}
+  // The same with its stream (several-devices drivers: stream.device says whose) and whether the host skipped the
+  // packet's (micro)frame (no data, not an error for on_isoc_packet); by default on_isoc_packet().
+  virtual void on_stream_packet(IsocStream &stream, const uint8_t *data, size_t len, bool error, bool skipped) {
+    this->on_isoc_packet(stream.ep_addr, data, len, error);
+  }
+  // Override in subclass to produce one isochronous packet (OUT endpoints). max_len is what
+  // the sample clock allows this packet to carry; return how many bytes were written. The
+  // rest of the packet is zero filled, so a short return is silence rather than stale audio.
+  // Called from USB-task context -- must be fast and non-blocking.
+  virtual size_t on_isoc_fill(uint8_t ep_addr, uint8_t *data, size_t max_len) { return 0; }
+  virtual void on_isoc_out_error(uint8_t ep_addr) {}
+  virtual size_t on_stream_fill(IsocStream &stream, uint8_t *data, size_t max_len) {
+    return this->on_isoc_fill(stream.ep_addr, data, max_len);
+  }
+  virtual void on_stream_out_error(IsocStream &stream) { this->on_isoc_out_error(stream.ep_addr); }
+  // Called on the main loop once the open sequence finished, successfully or not.
+  virtual void on_stream_open(IsocStream &stream, bool ok) {}
+#endif
 };
 // -----------------------------------------------------------------------------
 // USBHost -- USB host stack + stateless transfer submission engine.
@@ -754,12 +761,15 @@ class USBHost final : public Component {
   /// Host channels of a controller (0 high-speed, 1 full-speed): allocated now, committed to the configured devices,
   /// the hardware's total. False while the controller has no port (not in use).
   static bool channel_usage(uint8_t controller, int &used, int &committed, int &total) {
-    return usb_host_channel_usage(controller, &used, &committed, &total) == ESP_OK;
+    return get_usb_host() != nullptr && usb_host_channel_usage(controller, &used, &committed, &total) == ESP_OK;
   }
 #endif
   // Which of the ESP32-P4's two internal FSLS PHYs the full-speed OTG controller uses:
   // 0 is GPIO24/25, 1 is GPIO26/27 (the reset default). Set from the fs_pins option.
   void set_fs_phy_index(uint8_t index) { this->fs_phy_index_ = index; }
+#ifdef USE_USB_HOST_NVS_FS_PINS
+  void set_nvs_namespace(const char *ns);
+#endif
 #ifdef USE_USB_HOST_PER_PORT_FIFO_BIAS
   // How one host controller divides its hardware FIFO between received data, non-periodic
   // OUT and periodic OUT. The division caps the largest packet each direction can carry, so
@@ -813,6 +823,8 @@ class USBHost final : public Component {
   // nothing to reset.
   void stream_release(IsocStream &stream, USBClient *cb, usb_host_client_handle_t client_handle,
                       usb_device_handle_t device_handle);
+  void stream_reset_alt(IsocStream &stream, USBClient *cb);
+  void stream_finish_close(IsocStream &stream, USBClient *client);
 
   // Static trampoline stored as xfer->callback for every ISOC URB.
   // Iterates isoc_packet_desc[], calls client->on_isoc_packet() per packet, resubmits.
@@ -834,6 +846,15 @@ class USBHost final : public Component {
   /// Main loop: called after a device came or went.
   template<typename F> void add_on_devices_callback(F &&callback) {
     this->devices_callback_.add(std::forward<F>(callback));
+  }
+  bool boot_settled() const { return this->boot_settled_; }
+  bool reroute_pending() const { return this->reroute_ && !this->is_failed(); }
+  template<typename F> void add_on_boot_settled_callback(F &&callback) {
+    if (this->boot_settled_) {
+      callback();
+      return;
+    }
+    this->boot_settled_callback_.add(std::forward<F>(callback));
   }
   /// Main loop: the device at addr goes to `taker` alone (a driver that redirects whole devices), away
   /// from the drivers that hold it, which let go as on an unplug; they get it back once the taker lets
@@ -873,6 +894,7 @@ class USBHost final : public Component {
   void finish_mode_switch_(usb_device_handle_t handle);
   void forget_device_(usb_device_handle_t handle);
   void continue_take_(RoutedDevice &dev);
+  void boot_settle_step_();
 #ifdef USE_USB_HOST_SHARED_TASK
   static void client_task_fn(void *arg);
   [[noreturn]] void client_task_loop_();
@@ -886,9 +908,17 @@ class USBHost final : public Component {
   usb_host_client_handle_t client_handle_{nullptr};
   std::vector<RoutedDevice> devices_{};
   LazyCallbackManager<void()> devices_callback_;
+  LazyCallbackManager<void()> boot_settled_callback_;
+  uint8_t boot_settle_steps_{0};
+  uint32_t boot_enum_events_{0};
+  bool boot_settled_{false};
   bool reroute_{false};
   uint8_t peripheral_map_{0};  // 0: ESP-IDF's default, the high-speed controller
   uint8_t fs_phy_index_{1};
+#ifdef USE_USB_HOST_NVS_FS_PINS
+  void apply_nvs_fs_pins_();
+  const char *nvs_namespace_{nullptr};
+#endif
 #ifdef USE_USB_HOST_PER_PORT_FIFO_BIAS
   uint8_t port_fifo_bias_[SOC_USB_OTG_PERIPH_NUM]{};
   bool full_speed_only_{false};

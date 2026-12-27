@@ -55,7 +55,10 @@ _PERIPHERAL_MAPS = {
     CONTROLLERS_BOTH: 0b11,
 }
 CONF_FS_PINS = "fs_pins"
+CONF_NVS_NAMESPACE = "nvs_namespace"
 CONF_FULL_SPEED_ONLY = "full_speed_only"
+CONF_ISOCHRONOUS = "isochronous"
+CONF_FS_FIFO_BIAS = "full_speed_fifo_bias"
 CONF_MODE_SWITCH = "mode_switch"
 CONF_HID2HCI = "hid2hci"
 CONF_BULK_MESSAGES = "bulk_messages"
@@ -88,9 +91,6 @@ HID2HCI_METHODS = {
 # them, which also moves USB-Serial-JTAG to GPIO26/27.
 FS_PIN_CHOICES = {"26_27": 1, "24_25": 0}
 
-# Transfer-class requirement tracking. Consumer components call the require_*()
-# functions below; the FINAL-priority job turns the union into defines.
-KEY_TRANSFERS_REQUIRED = "transfers_required"
 TRANSFER_BULK = "bulk"
 TRANSFER_CONTROL = "control"
 TRANSFER_ISOC = "isoc"
@@ -299,7 +299,7 @@ def validate_usb_clients(configs: list[ConfigType]) -> list[ConfigType]:
     return configs
 
 
-def _final_validate(config: ConfigType) -> ConfigType:
+def _final_validate(config: ConfigType) -> None:
     # Any two overlapping clients could otherwise open the same device
     devices = config.get(CONF_DEVICES) or []
     raw_uarts = fv.full_config.get().get("usb_uart")
@@ -331,7 +331,6 @@ def _final_validate(config: ConfigType) -> ConfigType:
             if redundant
             else "narrow its filter so it no longer matches that device",
         )
-    return config
 
 
 FINAL_VALIDATE_SCHEMA = _final_validate
@@ -356,6 +355,8 @@ def _resolve_controllers(config: dict) -> dict:
                 f"dual_host runs both controllers; it contradicts {CONF_CONTROLLERS}: {controllers}"
             )
         controllers = CONTROLLERS_BOTH
+    if config.get(CONF_NVS_NAMESPACE) and get_esp32_variant() != VARIANT_ESP32P4:
+        raise cv.Invalid(f"{CONF_NVS_NAMESPACE} (the full-speed PHY at run time) is only supported on ESP32-P4")
     if controllers is None:
         return config
     if get_esp32_variant() != VARIANT_ESP32P4:
@@ -363,7 +364,7 @@ def _resolve_controllers(config: dict) -> dict:
             f"{CONF_CONTROLLERS} and {CONF_DUAL_HOST} are only supported on ESP32-P4"
         )
     if controllers != CONTROLLERS_HIGH_SPEED and not per_port_fifo_bias_available():
-        raise cv.Invalid(f"{CONF_CONTROLLERS}: {controllers} requires IDF >= 5.4.0")
+        raise cv.Invalid(f"{CONF_CONTROLLERS}: {controllers} requires IDF >= 5.5.3")
     config[CONF_CONTROLLERS] = controllers
     return config
 
@@ -375,7 +376,7 @@ def _validate_full_speed_only(config: dict) -> dict:
     if get_esp32_variant() not in (VARIANT_ESP32P4, VARIANT_ESP32S31):
         raise cv.Invalid(f"{CONF_FULL_SPEED_ONLY} is only supported on ESP32-P4 and ESP32-S31")
     if not per_port_fifo_bias_available():
-        raise cv.Invalid(f"{CONF_FULL_SPEED_ONLY} requires IDF >= 5.4.0")
+        raise cv.Invalid(f"{CONF_FULL_SPEED_ONLY} requires IDF >= 5.5.3")
     if config.get(CONF_CONTROLLERS) == CONTROLLERS_FULL_SPEED:
         raise cv.Invalid(
             f"{CONF_FULL_SPEED_ONLY} applies to the high-speed controller, which "
@@ -384,17 +385,22 @@ def _validate_full_speed_only(config: dict) -> dict:
     return config
 
 
-def _require_transfers(*kinds: str) -> None:
-    """Record transfer classes a consumer needs.
+def _validate_fs_fifo_bias(config: dict) -> dict:
+    if CONF_FS_FIFO_BIAS not in config:
+        return config
+    if not per_port_fifo_bias_available():
+        raise cv.Invalid(f"{CONF_FS_FIFO_BIAS} requires IDF >= 5.5.3")
+    if fs_peripheral_index() is None:
+        raise cv.Invalid(f"{CONF_FS_FIFO_BIAS}: no full-speed controller runs in this configuration")
+    return config
 
-    Recording rather than emitting keeps this callable from any consumer at any
-    codegen priority, and lets the reconcile job below see the union of every
-    request instead of whatever the first caller happened to ask for.
-    """
-    required = CORE.data.setdefault(DOMAIN, {}).setdefault(
-        KEY_TRANSFERS_REQUIRED, set()
-    )
-    required.update(kinds)
+
+def _require_transfers(*kinds: str) -> None:
+    required = set(kinds)
+    if TRANSFER_ISOC in required:
+        required.add(TRANSFER_CONTROL)
+    for kind in sorted(required):
+        cg.add_define(_TRANSFER_DEFINES[kind])
 
 
 def require_bulk_transfers() -> None:
@@ -416,29 +422,9 @@ def require_isoc_transfers() -> None:
     """Request the isochronous stream API.
 
     Selecting an alt-setting is a control transfer, so isochronous cannot stand on
-    its own. The implication is resolved in the reconcile job rather than here, so
-    a consumer only has to state what it actually uses.
+    its own.
     """
     _require_transfers(TRANSFER_ISOC)
-
-
-@coroutine_with_priority(CoroPriority.FINAL)
-async def _emit_transfer_defines() -> None:
-    """Emit the transfer-class defines once, after every require_*() call.
-
-    Consumer to_code() runs at a higher priority than FINAL, so by the time this
-    job runs every request has been recorded. Reading the set inline from
-    usb_host's own to_code() instead would depend on component iteration order and
-    would silently drop the requests of any consumer that had not run yet.
-    """
-    required = set(CORE.data.get(DOMAIN, {}).get(KEY_TRANSFERS_REQUIRED, ()))
-    if TRANSFER_ISOC in required:
-        # Alt-setting selection is a control transfer, so isochronous cannot stand
-        # alone; usb_host.h enforces the same dependency with an #error for anyone
-        # defining the macros by hand.
-        required.add(TRANSFER_CONTROL)
-    for kind in sorted(required):
-        cg.add_define(_TRANSFER_DEFINES[kind])
 
 
 # Per-port hardware FIFO biasing. The DWC controller divides one FIFO between received
@@ -470,12 +456,12 @@ _FIFO_BIAS_VALUES = {
 
 
 def per_port_fifo_bias_available() -> bool:
-    """Whether the build uses the patched espressif/usb component (IDF >= 5.4, its minimum).
+    """Whether the build uses the patched espressif/usb component (IDF >= 5.5.3, its minimum).
 
     From IDF 6.0 it is the USB host; on IDF 5.x it replaces the IDF built-in of the same
     name. Older IDFs keep the built-in and only the global Kconfig bias.
     """
-    return idf_version() >= cv.Version(5, 4, 0)
+    return idf_version() >= cv.Version(5, 5, 3)
 
 
 def fs_peripheral_index() -> int | None:
@@ -567,9 +553,16 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_DUAL_HOST, default=False): cv.boolean,
             cv.Optional(CONF_CONTROLLERS): cv.one_of(*_PERIPHERAL_MAPS, lower=True),
             cv.Optional(CONF_FS_PINS, default="26_27"): cv.enum(FS_PIN_CHOICES),
+            cv.Optional(CONF_NVS_NAMESPACE): cv.All(
+                cv.string_strict, cv.Length(max=15)
+            ),
             # The high-speed controller as a full/low-speed host: it ignores the
             # high-speed chirp, so every device and hub on it runs at full or low speed.
             cv.Optional(CONF_FULL_SPEED_ONLY): cv.boolean,
+            cv.Optional(CONF_ISOCHRONOUS, default=False): cv.boolean,
+            cv.Optional(CONF_FS_FIFO_BIAS): cv.one_of(
+                FIFO_BIAS_BALANCED, FIFO_BIAS_IN, FIFO_BIAS_PERIODIC_OUT, lower=True
+            ),
             # Devices that enumerate in the wrong mode, switched before they are routed.
             cv.Optional(CONF_MODE_SWITCH): cv.ensure_list(MODE_SWITCH_SCHEMA),
         }
@@ -586,6 +579,7 @@ CONFIG_SCHEMA = cv.All(
     _resolve_controllers,
     _validate_full_speed_only,
     _store_host_options,
+    _validate_fs_fifo_bias,
 )
 
 
@@ -658,10 +652,9 @@ def _sync_usb_component_override() -> str:
 
 
 async def register_usb_client(config: ConfigType) -> MockObj:
-    var = cg.new_Pvariable(
-        config[CONF_ID], config.get(CONF_VID, 0), config.get(CONF_PID, 0)
+    var = await cg.new_component(
+        config, config.get(CONF_VID, 0), config.get(CONF_PID, 0)
     )
-    await cg.register_component(var, config)
     # UTF-16 literals, the encoding the descriptors use, so the device compares code units
     if (manufacturer := config.get(CONF_MANUFACTURER)) is not None:
         cg.add(
@@ -699,10 +692,11 @@ async def to_code(config: ConfigType) -> None:
     set_idf_sdkconfig_default("CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE", 1024)
     if config.get(CONF_ENABLE_HUBS):
         add_idf_sdkconfig_option("CONFIG_USB_HOST_HUBS_SUPPORTED", True)
-        # ESP-IDF resets a hub port once and starts its 30 ms wait when it sends the reset request,
-        # not when the reset ends. A device that is not ready fails its first request and is never
-        # enumerated (espressif/esp-usb#687; seen with the second hub chip inside a 7-port Genesys
-        # Logic hub, 05E3:0610, which works with 50 ms or more).
+        # The USB driver in ESP-IDF 5.x resets a hub port once and starts its 30 ms wait when it sends
+        # the reset request, not when the reset ends. A device that is not ready fails its first
+        # request and is never enumerated (espressif/esp-usb#687; seen with the second hub chip
+        # inside a 7-port Genesys Logic hub, 05E3:0610, which works with 50 ms or more).
+        # espressif/usb 1.7.0 (IDF 6) starts the wait when the reset ends.
         set_idf_sdkconfig_default(
             "CONFIG_USB_HOST_EXT_PORT_RESET_RECOVERY_DELAY_MS", 100
         )
@@ -710,8 +704,7 @@ async def to_code(config: ConfigType) -> None:
     cg.add_define("USB_HOST_MAX_REQUESTS", config[CONF_MAX_TRANSFER_REQUESTS])
     cg.add_define("USB_HOST_MAX_PACKET_SIZE", config[CONF_MAX_PACKET_SIZE])
 
-    var = cg.new_Pvariable(config[CONF_ID])
-    await cg.register_component(var, config)
+    var = await cg.new_component(config)
     CORE.add_job(_usb_match_guards)
 
     if (controllers := config.get(CONF_CONTROLLERS)) not in (
@@ -720,8 +713,15 @@ async def to_code(config: ConfigType) -> None:
     ):
         cg.add(var.set_peripheral_map(_PERIPHERAL_MAPS[controllers]))
     cg.add(var.set_fs_phy_index(config[CONF_FS_PINS]))
+    if namespace := config.get(CONF_NVS_NAMESPACE):
+        cg.add_define("USE_USB_HOST_NVS_FS_PINS")
+        cg.add(var.set_nvs_namespace(namespace))
     if config.get(CONF_FULL_SPEED_ONLY):
         cg.add(var.set_full_speed_only(True))
+    if config[CONF_ISOCHRONOUS]:
+        require_isoc_transfers()
+    if (bias := config.get(CONF_FS_FIFO_BIAS)) is not None:
+        set_port_fifo_bias(fs_peripheral_index(), bias)
 
     for entry in config.get(CONF_MODE_SWITCH) or ():
         vid, pid = entry[CONF_VID], entry[CONF_PID]
@@ -749,11 +749,6 @@ async def to_code(config: ConfigType) -> None:
                 vid, pid, request_type, request, value, index, data
             )
         )
-
-    # FINAL: require_*() calls arrive from consumer to_code() at higher priorities, so
-    # turn the collected set into defines once after every job ran. Emitting per call
-    # instead would make the result depend on component iteration order.
-    CORE.add_job(_emit_transfer_defines)
 
     # FINAL for the same reason: a consumer's set_port_fifo_bias() runs at its own
     # priority, and reading the record here would depend on component iteration order.
